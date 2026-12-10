@@ -337,13 +337,14 @@ static char *put_tenths(char *p, int16_t v)
 /*  Screen snapshot + drawing                                          */
 /* ------------------------------------------------------------------ */
 enum { SCR_SPEED, SCR_TIME, SCR_ADJUST, SCR_TEMP };
+enum { TSRC_NONE, TSRC_DHT11, TSRC_DHT22, TSRC_DS18B20 };   /* temperature sensor type */
 enum { MSG_NONE, MSG_NO_DATA, MSG_CORRUPT, MSG_WAIT_FIX, MSG_WAIT_TIME };
 
 typedef struct {
 	uint8_t  screen, minimal, corrupt, dummy, fix, have_time, sats, msg;
 	uint8_t  hh, mm, ss, mon, day, temp_ok;
 	uint8_t  dst_auto, dst_on;   /* auto-DST enabled / currently in daylight time */
-	uint8_t  temp_err;           /* 255 = DHT not read yet, else a DHT_E_* code (shown when there is no reading) */
+	uint8_t  temp_src, temp_err; /* TSRC_* of the sensor in use; last read result (DHT_E_* code, 255 = none yet) */
 	uint16_t year;
 	int16_t  speed;      /* stable integer km/h */
 	int16_t  offset;     /* UTC offset shown, minutes (effective on TIME, standard on SET TIME) */
@@ -360,15 +361,6 @@ static const char *msg_text(uint8_t m)
 	case MSG_WAIT_TIME: return "Waiting for time";
 	default:            return "";
 	}
-}
-
-static const char *temp_msg(uint8_t e)
-{
-	if (e == 255) return "DHT starting...";
-	if (e == 1)   return "DHT line low";
-	if (e == 2)   return "DHT no response";
-	if (e == 0)   return "Waiting for DHT";
-	return "DHT bad data";
 }
 
 static void draw_badge(void)           /* inverted "BAD DATA" in the header's left corner */
@@ -393,7 +385,8 @@ static void draw_snap(const Snap *s)
 	char b[16], *p;
 
 	if (s->screen == SCR_TEMP) {
-		gfx_text(0, 0, "TEMP", 1, 1);
+		static const char *const TSRC_NAME[] = { "TEMP", "DHT11", "DHT22", "DS18B20" };
+		gfx_text(0, 0, TSRC_NAME[s->temp_src & 3], 1, 1);
 		if (s->temp_ok) {
 			put_tenths(b, s->temp10);
 			int scale = gfx_width(b, 3) <= 96 ? 3 : 2;
@@ -408,13 +401,15 @@ static void draw_snap(const Snap *s)
 			gfx_box(dx + 3, y0, 1, 4, 1);
 			gfx_text(dx + 6, y0, "C", 2, 1);
 
-			p = b; *p++ = 'R'; *p++ = 'H'; *p++ = ' ';
-			p = put_tenths(p, s->hum10);
-			*p++ = '%'; *p = 0;
-			gfx_text_centered(48, b, 1, 1);
+			if (s->temp_src != TSRC_DS18B20) {                   /* the DS18B20 has no humidity */
+				p = b; *p++ = 'R'; *p++ = 'H'; *p++ = ' ';
+				p = put_tenths(p, s->hum10);
+				*p++ = '%'; *p = 0;
+				gfx_text_centered(48, b, 1, 1);
+			}
 		} else {
 			gfx_text_centered(20, "--.- C", 2, 1);
-			gfx_text_centered(46, temp_msg(s->temp_err), 1, 1);
+			gfx_text_centered(46, "Waiting for sensor", 1, 1);
 		}
 	} else if (s->screen == SCR_SPEED) {
 		if (s->minimal) {                                    /* only the speed number */

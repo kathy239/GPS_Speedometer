@@ -7,7 +7,8 @@
  *   GPS TX  -> PD6 (USART1 RX)     GPS RX -> PD5 (USART1 TX)
  *   OLED SDA-> PC1                 OLED SCL -> PC2
  *   K1..K4  -> PC3, PC4, PC5, PC6  (other side of each key to GND)
- *   DHT     -> PD4  (DHT11 / DHT22 data pin)
+ *   TEMP    -> PD4  (DHT11 / DHT22 / DS18B20 data pin, type detected automatically)
+ *              DS18B20 needs VDD (not parasite power) and a 4.7k pull-up from DATA to 3.3V
  *   PD1 is SWIO (programming / debug) - keep it free.  PD7 is NRST by default.
  *
  * Keys
@@ -38,6 +39,14 @@
 #include <string.h>
 #include "gps_core.h"
 
+/* Debug console size (flash is tight on the CH32V003, the console strings + printf are the biggest part):
+ *   0 = no console at all (smallest)
+ *   1 = lite: status, raw, dht, dummy, help, exit
+ *   2 = full: lite + baud, txtest, restore and the dummy satellite table */
+#ifndef DEBUG_CONSOLE
+#define DEBUG_CONSOLE 1
+#endif
+
 /* ------------------------------------------------------------------ */
 /*  Pins and settings                                                  */
 /* ------------------------------------------------------------------ */
@@ -62,6 +71,12 @@ static void __attribute__((noinline)) dht_hw_release(void) { funDigitalWrite(PIN
 #define DHT_TICKS_PER_US   DELAY_US_TIME      /* 6 ticks per microsecond (SysTick = HCLK/8) */
 #define DHT_DELAY_MS(n)    Delay_Ms(n)
 #include "dht.h"
+
+/* DS18B20 (1-Wire) shares the pin and the three pin hooks above. */
+#define OW_DELAY_US(n)     Delay_Us(n)
+#define OW_IRQ_OFF()       __disable_irq()
+#define OW_IRQ_ON()        __enable_irq()
+#include "ds18b20.h"
 
 #define LONG_PRESS_MS     800
 #define DEBOUNCE_MS       25
@@ -207,17 +222,24 @@ static void rx_stats_reset(uint32_t now)
 static void gps_poll(void)
 {
 	uint32_t now = millis();
+#if DEBUG_CONSOLE
 	char chunk[24];
+#endif
 	uint8_t n = 0;
 	while (rx_tail != rx_head) {
 		uint8_t c = rx_ring[rx_tail];
 		rx_tail = (rx_tail + 1) & (RX_RING - 1);
 		rx_chars++; last_rx_ms = now;
 		if (!((c >= 32 && c <= 126) || c == '\r' || c == '\n')) rx_bad++;
+#if DEBUG_CONSOLE
 		if (raw_echo && n < sizeof chunk) chunk[n++] = (char)c;
+#endif
 		nmea_feed((char)c, now);
 	}
+#if DEBUG_CONSOLE
 	if (n) _write(0, chunk, n);                        /* raw NMEA echo via the debug wire */
+#endif
+	(void)n;
 }
 
 /* ------------------------------------------------------------------ */
@@ -461,35 +483,98 @@ static void set_dummy(uint8_t on)
 }
 
 /* ------------------------------------------------------------------ */
-/*  DHT11 / DHT22 temperature & humidity sensor                        */
+/*  Temperature sensor on PD4: DHT11 / DHT22 / DS18B20, auto-detected  */
 /* ------------------------------------------------------------------ */
-static uint8_t  dht_ok;
-static int16_t  dht_temp10, dht_hum10;
-static uint8_t  dht_err_last = 255;                     /* 255 = not read yet */
+/* Detection: a 1-Wire reset + ROM read (CRC checked) finds a DS18B20. If nothing answers, the pin is
+ * read as a DHT (DHT_TYPE_AUTO tells DHT11 from DHT22). After SENS_FAIL_REDETECT failed reads in a
+ * row the type is forgotten and detected again, so the sensor can be swapped while running. */
+enum { SENS_NONE, SENS_DHT, SENS_DS18B20 };
+#define SENS_FAIL_REDETECT 5
+
+static uint8_t  dht_ok;                                 /* 1 = recent good reading, any sensor type */
+static int16_t  dht_temp10, dht_hum10;                  /* hum10 is 0 and unused for the DS18B20    */
+static uint8_t  dht_err_last = 255;                     /* last result as a DHT_E_* code, 255 = not read yet */
 static uint32_t dht_last_ok, dht_next_poll = 2500;      /* first read 2.5 s after power-up */
+static uint8_t  sens_kind, sens_fail, temp_src_cur;     /* temp_src_cur: TSRC_* of the last good reading */
+static uint8_t  ds_busy;                                /* 1 = DS18B20 conversion running */
+static uint32_t ds_ready_ms;
+
+static void sensor_good(uint32_t now, uint8_t src)
+{
+	sens_fail = 0; dht_ok = 1; dht_last_ok = now ? now : 1; temp_src_cur = src;
+}
+
+static void sensor_failed(void)
+{
+	if (++sens_fail >= SENS_FAIL_REDETECT) { sens_fail = 0; sens_kind = SENS_NONE; ds_busy = 0; }
+}
 
 static void dht_do_read(uint32_t now)                   /* blocks ~25 ms; the GPS interrupt keeps running */
 {
 	int16_t t, h;
 	uint8_t e = dht_read(DHT_TYPE, &t, &h);
 	dht_err_last = e;
-	if (e == DHT_OK) { dht_temp10 = t; dht_hum10 = h; dht_ok = 1; dht_last_ok = now ? now : 1; }
+	if (e == DHT_OK) {
+		dht_temp10 = t; dht_hum10 = h;
+		sens_kind = SENS_DHT;
+		uint8_t is11 = (DHT_TYPE == DHT_TYPE_AUTO) ? (dht_raw[0] >= 4) : (DHT_TYPE == DHT_TYPE_11);
+		sensor_good(now, is11 ? TSRC_DHT11 : TSRC_DHT22);
+	} else if (sens_kind == SENS_DHT) {
+		sensor_failed();
+	}
+}
+
+static void ds_finish(uint32_t now)                     /* ~6 ms, called when the conversion is done */
+{
+	int16_t t = 0;
+	uint8_t e = ds_read(&t);
+	dht_err_last = DS_TO_DHT_ERR[e];
+	if (e == DS_E_OK) { dht_temp10 = t; dht_hum10 = 0; sensor_good(now, TSRC_DS18B20); }
+	else              sensor_failed();
+}
+
+static void sensor_poll(uint32_t now)
+{
+	if (sens_kind == SENS_DS18B20 || (sens_kind == SENS_NONE && ds_probe())) {
+		if (sens_kind != SENS_DS18B20) { sens_kind = SENS_DS18B20; ds_fresh = 1; }
+		if (ds_start()) { ds_busy = 1; ds_ready_ms = now + DS_CONVERT_MS; }
+		else            { dht_err_last = DHT_E_NO_RESPONSE; sensor_failed(); }
+		return;
+	}
+	dht_do_read(now);                                   /* a DHT, or nothing connected */
 }
 
 static void poll_dht(uint32_t now)
 {
 	if (dummy_active) return;
-	if ((int32_t)(now - dht_next_poll) >= 0) {
+	if (ds_busy) {
+		if ((int32_t)(now - ds_ready_ms) >= 0) { ds_busy = 0; ds_finish(now); }
+	} else if ((int32_t)(now - dht_next_poll) >= 0) {
 		dht_next_poll = now + DHT_POLL_MS;
-		dht_do_read(now);
+		sensor_poll(now);
 	}
 	if (dht_ok && (now - dht_last_ok) >= DHT_STALE_MS) dht_ok = 0;
+}
+
+/* Debug command "dht": forget the type, detect again and read now (blocks ~0.85 s for a DS18B20). */
+static void sensor_debug(uint32_t now)
+{
+	ds_busy = 0; sens_fail = 0; sens_kind = SENS_NONE;
+	if (ds_probe()) {
+		sens_kind = SENS_DS18B20; ds_fresh = 1;
+		if (ds_start()) {
+			for (int i = 0; i < DS_CONVERT_MS; i++) { Delay_Ms(1); gps_poll(); }
+			ds_finish(millis());
+		} else dht_err_last = DHT_E_NO_RESPONSE;
+	} else {
+		dht_do_read(now);
+	}
 }
 
 /* ------------------------------------------------------------------ */
 /*  Application state                                                  */
 /* ------------------------------------------------------------------ */
-static uint8_t screen = SCR_SPEED;
+static uint8_t screen = SCR_TEMP;          /* boot page: temperature + humidity (K1 = speed) */
 
 static void poll_speed(uint32_t now)
 {
@@ -533,10 +618,12 @@ static void build_snap(Snap *s, uint32_t now)
 	s->speed = filt.shown;
 	if (dummy_active) {
 		s->temp_ok = 1;
+		s->temp_src = TSRC_DHT22;
 		s->temp10 = 245;
 		s->hum10 = 520;
 	} else {
 		s->temp_ok = dht_ok;
+		s->temp_src = dht_ok ? temp_src_cur : TSRC_NONE;
 		s->temp_err = dht_err_last;
 		s->temp10 = dht_temp10;
 		s->hum10 = dht_hum10;
@@ -557,6 +644,7 @@ static void build_snap(Snap *s, uint32_t now)
 	if (screen == SCR_SPEED && !fix) s->msg = status_msg(now);
 }
 
+#if DEBUG_CONSOLE
 /* ------------------------------------------------------------------ */
 /*  Debug console (over the SWIO programming wire, minichlink -T)      */
 /* ------------------------------------------------------------------ */
@@ -583,6 +671,7 @@ static void print_age(const char *name, uint32_t t)
 
 static void print_dk(int v) { printf("%d.%d", v / 10, v % 10); }
 
+#if DEBUG_CONSOLE >= 2
 static void print_dummy_sats(void)
 {
 	printf("-- DUMMY satellites (simulated) --\n Sys   PRN  Elev  Azim  SNR  Used\n");
@@ -593,14 +682,25 @@ static void print_dummy_sats(void)
 	printf("Used in fix: %d of %d\n", dummy_sats_used(), (int)NUM_DUMMY);
 }
 
+#else
+#define print_dummy_sats() ((void)0)
+#endif
+
 static void print_dht(void)
 {
-	printf("DHT (PD4): %s | raw %x %x %x %x %x (%d bits)\n",
-	       dht_err_last == 255 ? "not read yet" : dht_err_text(dht_err_last),
-	       dht_raw[0], dht_raw[1], dht_raw[2], dht_raw[3], dht_raw[4], dht_bits);
-	if (dht_last_ok)
-		printf("  last good: %d.%d C, %d.%d %%RH%s\n", dht_temp10 / 10, (dht_temp10 < 0 ? -dht_temp10 : dht_temp10) % 10,
-		       dht_hum10 / 10, dht_hum10 % 10, dht_ok ? "" : " (stale)");
+	printf("Temp sensor (PD4): %s | %s\n",
+	       sens_kind == SENS_DS18B20 ? "DS18B20" : sens_kind == SENS_DHT ? "DHT" : "not detected",
+	       dht_err_last == 255 ? "not read yet" : dht_err_text(dht_err_last));
+	if (sens_kind == SENS_DS18B20)
+		printf("  ROM %x %x %x %x %x %x %x %x\n",
+		       ds_rom[0], ds_rom[1], ds_rom[2], ds_rom[3], ds_rom[4], ds_rom[5], ds_rom[6], ds_rom[7]);
+	else
+		printf("  raw %x %x %x %x %x (%d bits)\n", dht_raw[0], dht_raw[1], dht_raw[2], dht_raw[3], dht_raw[4], dht_bits);
+	if (dht_last_ok) {
+		printf("  last good: %d.%d C", dht_temp10 / 10, (dht_temp10 < 0 ? -dht_temp10 : dht_temp10) % 10);
+		if (temp_src_cur != TSRC_DS18B20) printf(", %d.%d %%RH", dht_hum10 / 10, dht_hum10 % 10);
+		printf("%s\n", dht_ok ? "" : " (stale)");
+	}
 }
 
 static void print_status(void)
@@ -659,13 +759,16 @@ static void print_help(void)
 {
 	printf("\nDebug commands (word + Enter):\n"
 	       "  status (s)  report      raw (r)  raw NMEA echo on/off\n"
+#if DEBUG_CONSOLE >= 2
 	       "  baud (b)    cycle GPS baud 9600/38400/115200/4800\n"
 	       "  txtest (t)  ask GPS to stop GSV (tests MCU TX -> GPS RX)   restore (y)  GSV on again\n"
-	       "  dummy (d)   dummy test: simulated satellites, fix, jittery speed, time\n"
-	       "  dht         read the DHT sensor now: shows the error and the raw bytes\n"
+#endif
+	       "  dummy (d)   dummy test: simulated fix, speed, time\n"
+	       "  dht         detect + read the temperature sensor now (DHT11/22 or DS18B20)\n"
 	       "  exit        leave debug mode (stops raw echo and dummy)\n");
 }
 
+#if DEBUG_CONSOLE >= 2
 static void gps_send_cmd(const char *body)              /* body without '$' and '*CS' */
 {
 	char out[40]; uint8_t cs = 0, n = 0;
@@ -679,6 +782,8 @@ static void gps_send_cmd(const char *body)              /* body without '$' and 
 	printf("MCU TX -> GPS RX: %s", out);
 }
 
+#endif /* DEBUG_CONSOLE >= 2 */
+
 static void run_command(uint32_t now)
 {
 	const char *c = cmd_buf;
@@ -691,6 +796,7 @@ static void run_command(uint32_t now)
 
 	if      (!strcmp(c, "status")  || !strcmp(c, "s")) print_status();
 	else if (!strcmp(c, "raw")     || !strcmp(c, "r")) { raw_echo = !raw_echo; printf("\nRaw NMEA echo %s\n", raw_echo ? "ON" : "OFF"); }
+#if DEBUG_CONSOLE >= 2
 	else if (!strcmp(c, "baud")    || !strcmp(c, "b")) {
 		baud_idx = (baud_idx + 1) % NUM_BAUDS;
 		gps_uart_set_baud(BAUDS[baud_idx]);
@@ -705,6 +811,7 @@ static void run_command(uint32_t now)
 		gps_send_cmd("PCAS03,1,1,1,1,1,1,0,1");
 		printf("GSV restore sent (a GPS power cycle also restores defaults).\n");
 	}
+#endif
 	else if (!strcmp(c, "dummy")   || !strcmp(c, "d")) {
 		set_dummy(!dummy_active);
 		if (dummy_active) {
@@ -714,11 +821,13 @@ static void run_command(uint32_t now)
 			print_dummy_sats();
 		} else printf("\nDUMMY TEST OFF: display uses the real GPS again.\n");
 	}
-	else if (!strcmp(c, "dht"))                       { dht_do_read(now); print_dht(); }
+	else if (!strcmp(c, "dht"))                       { sensor_debug(now); print_dht(); }
 	else if (!strcmp(c, "help")    || !strcmp(c, "?")) print_help();
 	else if (!strcmp(c, "exit")) { raw_echo = 0; set_dummy(0); debug_mode = 0; printf("\nDEBUG MODE OFF\n"); }
 	else printf("Unknown command. Type 'help'.\n");
 }
+
+#endif /* DEBUG_CONSOLE */
 
 /* ------------------------------------------------------------------ */
 /*  Main                                                               */
@@ -754,8 +863,10 @@ int main(void)
 		poll_speed(now);
 		poll_dht(now);
 
+#if DEBUG_CONSOLE
 		poll_input();                                   /* debug-wire input (minichlink -T) */
 		if (cmd_ready) { run_command(now); cmd_len = 0; cmd_ready = 0; }
+#endif
 
 		for (int i = 0; i < NUM_KEYS; i++) key_update(&keys[i], now);
 		Key *K1 = &keys[0], *K2 = &keys[1], *K3 = &keys[2], *K4 = &keys[3];
