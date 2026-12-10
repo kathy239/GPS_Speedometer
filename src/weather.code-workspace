@@ -1,0 +1,12 @@
+{
+  "folders": [
+	{
+		"path": "../../weather"
+	},
+	{
+		"name": "GPS-CH32V003",
+		"path": ".."
+	}
+],
+  "settings": {}
+}
