@@ -55,6 +55,29 @@ Switch automatic DST off for QLD, WA and NT.
 - **Fix lost or data corrupt:** the full screen returns, with titles,
   satellite information and status messages.
 
+## Source layout
+
+| File                 | Contents                                                              |
+| -------------------- | --------------------------------------------------------------------- |
+| `gps_speedometer.c`  | Application: screen selection, keys handling, dummy test mode, debug console, `main()` |
+| `gps.c/.h`           | GPS reading: USART1 RX ring buffer, NMEA parser (RMC/GGA), receive statistics, corrupt-data detector |
+| `speed_filter.c/.h`  | Speed filter: median, smoothing, standing detection, stable digit      |
+| `oled.c/.h`          | SSD1306 driver over bit-banged I2C                                     |
+| `display.c/.h`       | Page renderer, number formatting and the screen layouts (`Snap`)      |
+| `font8x8_ascii.c/.h` | 8x8 font table                                                         |
+| `temp_sensor.c/.h`   | DHT11 / DHT22 / DS18B20 auto-detection and polling                     |
+| `dht.c/.h`           | DHT11 / DHT22 driver                                                   |
+| `ds18b20.c/.h`       | DS18B20 / DS1822 1-Wire driver                                         |
+| `sensor_hw.h`        | Pin hooks for the sensor data pin (shared by the two drivers)          |
+| `settings.c/.h`      | UTC offset, automatic DST, flash storage                               |
+| `keys.c/.h`          | Debounced keys with long press and auto-repeat                         |
+| `timebase.c/.h`      | `millis()` from SysTick                                                |
+| `calendar.c/.h`      | Date maths (days since 1970)                                           |
+| `config.h`           | Pin assignments and the `DEBUG_CONSOLE` build option                   |
+
+Headers hold only declarations, types and macros; all code is in the `.c` files.
+PlatformIO compiles every `.c` in `src/`; the Makefile lists them in `ADDITIONAL_C_FILES`.
+
 ## Build and flash
 
 ```sh
