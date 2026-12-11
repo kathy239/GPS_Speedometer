@@ -30,15 +30,17 @@
  *   Fix lost / data corrupt: the full screen (titles, satellites, messages) returns.
  *
  * Source layout
- *   gps_speedometer.c  application: screens, keys handling, dummy test mode, debug console, main()
- *   gps.c              GPS UART + NMEA parser + receive statistics
- *   speed_filter.c     speed filter (median, smoothing, standing detection)
- *   oled.c             SSD1306 driver (bit-banged I2C)
- *   display.c          page renderer + screen layouts
- *   temp_sensor.c      DHT11 / DHT22 / DS18B20 auto-detection (drivers: dht.c, ds18b20.c)
- *   settings.c         UTC offset, auto-DST, flash storage
- *   keys.c, timebase.c, calendar.c, font8x8_ascii.c
- *   config.h           pins and build options (DEBUG_CONSOLE)
+ *   gps_speedometer.c          application: screens, keys handling, dummy test mode, debug console, main()
+ *   drivers/gps_uart.c         GPS UART (USART1 interrupt + ring buffer) feeding lib/NmeaGps
+ *   drivers/oled_port.c        I2C pin hooks for lib/PagedOLED
+ *   drivers/temp_sensor_port.c pin hooks for lib/AutoTempSensor (DHT11/22, DS18B20)
+ *   ui/display.c               screen layouts, drawn with lib/PagedOLED
+ *   ui/keys.c                  debounced keys, long press, auto-repeat
+ *   system/settings.c          UTC offset, auto-DST, flash storage
+ *   system/timebase.c          millis() from SysTick
+ *   config/config.h            pins and build options (DEBUG_CONSOLE)
+ * Libraries (lib/): NmeaGps (NMEA parser, speed filter, calendar), PagedOLED (SSD1306 + renderer +
+ * font), AutoTempSensor (temperature sensors)
  *
  * Debug (silent by default). The CH32V003 has no USB, so the console runs over the
  * programming wire: connect a WCH-LinkE and run   minichlink -T
@@ -48,18 +50,15 @@
 #include "ch32fun.h"
 #include <stdio.h>
 #include <string.h>
-#include "config.h"
-#include "timebase.h"
-#include "calendar.h"
-#include "keys.h"
-#include "gps.h"
-#include "speed_filter.h"
-#include "oled.h"
-#include "display.h"
-#include "settings.h"
-#include "dht.h"
-#include "ds18b20.h"
-#include "temp_sensor.h"
+#include "config/config.h"
+#include "system/timebase.h"
+#include "ui/keys.h"
+#include "drivers/gps_uart.h"
+#include "ui/display.h"
+#include "NmeaGps.h"                /* lib/NmeaGps: NMEA parser, speed filter, calendar */
+#include "PagedOLED.h"              /* lib/PagedOLED: SSD1306 driver + page renderer   */
+#include "system/settings.h"
+#include "AutoTempSensor.h"         /* lib/AutoTempSensor: DHT11 / DHT22 / DS18B20 */
 
 #define DISPLAY_MS        100
 #define FULL_REFRESH_MS   10000     /* safety net: resend the whole screen this often */
@@ -135,8 +134,7 @@ static void poll_speed(uint32_t now)
 		if (now - last_dummy >= 1000) { last_dummy = now; filter_add(dummy_raw(now)); }
 		return;
 	}
-	if (!gps_fix(now)) { filter_reset(); gps.speed_new = 0; return; }   /* no fix: forget old readings */
-	if (gps.speed_new) { gps.speed_new = 0; filter_add(gps.speed_dkmh); }
+	gps_speed_update(now);                                /* NmeaGps: fix check + speed filter */
 }
 
 static uint8_t status_msg(uint32_t now)
@@ -183,11 +181,10 @@ static void build_snap(Snap *s, uint32_t now)
 
 	if (time_ok) {
 		uint32_t e = epoch + (uint32_t)(int32_t)(effective_offset(epoch) * 60);
-		uint32_t sod = e % 86400u;
 		int y, m, d;
 		civil_from_days((int32_t)(e / 86400u), &y, &m, &d);
 		s->have_time = 1;
-		s->hh = (uint8_t)(sod / 3600u); s->mm = (uint8_t)(sod / 60u % 60u); s->ss = (uint8_t)(sod % 60u);
+		time_of_day(e, &s->hh, &s->mm, &s->ss);
 		s->year = (uint16_t)y; s->mon = (uint8_t)m; s->day = (uint8_t)d;
 	}
 	if (screen == SCR_SPEED)      s->minimal = fix && !corrupt;
@@ -242,7 +239,7 @@ static void print_dht(void)
 {
 	printf("Temp sensor (PD4): %s | %s\n",
 	       sens_kind == SENS_DS18B20 ? "DS18B20" : sens_kind == SENS_DHT ? "DHT" : "not detected",
-	       dht_err_last == 255 ? "not read yet" : dht_err_text(dht_err_last));
+	       temp_sensor_err_text());
 	if (sens_kind == SENS_DS18B20)
 		printf("  ROM %x %x %x %x %x %x %x %x\n",
 		       ds_rom[0], ds_rom[1], ds_rom[2], ds_rom[3], ds_rom[4], ds_rom[5], ds_rom[6], ds_rom[7]);
@@ -277,9 +274,10 @@ static void print_status(void)
 	printf(" -> shown %d km/h (%s)\n", filt.shown, filt.standing ? "standing" : "moving");
 	if (gps.have_time) {
 		int y, m, d;
+		uint8_t hh, mi, ss;
 		civil_from_days((int32_t)(gps.epoch / 86400u), &y, &m, &d);
-		uint32_t sod = gps.epoch % 86400u;
-		printf("UTC: %d-%d-%d %d:%d:%d\n", y, m, d, (int)(sod / 3600), (int)(sod / 60 % 60), (int)(sod % 60));
+		time_of_day(gps.epoch, &hh, &mi, &ss);
+		printf("UTC: %d-%d-%d %d:%d:%d\n", y, m, d, hh, mi, ss);
 		printf("Std offset %d min, auto-DST %s, DST now %s (effective offset %d min)\n",
 		       offset_min, dst_auto ? "ON" : "off", au_dst_active(gps.epoch) ? "yes" : "no",
 		       effective_offset(gps.epoch));
@@ -357,7 +355,7 @@ static void run_command(uint32_t now)
 			print_dummy_sats();
 		} else printf("\nDUMMY TEST OFF: display uses the real GPS again.\n");
 	}
-	else if (!strcmp(c, "dht"))                       { sensor_debug(now); print_dht(); }
+	else if (!strcmp(c, "dht"))                       { temp_sensor_redetect(now, gps_poll); print_dht(); }
 	else if (!strcmp(c, "help")    || !strcmp(c, "?")) print_help();
 	else if (!strcmp(c, "exit")) { raw_echo = 0; set_dummy(0); debug_mode = 0; printf("\nDEBUG MODE OFF\n"); }
 	else printf("Unknown command. Type 'help'.\n");
@@ -377,7 +375,7 @@ int main(void)
 
 	cfg_load();
 	filter_reset();
-	gps.hdop10 = -1;
+	gps_init();
 	gps_uart_begin();
 	oled_init();
 	corrupt_window_reset(millis());

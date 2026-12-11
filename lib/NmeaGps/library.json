@@ -1,0 +1,12 @@
+{
+  "name": "NmeaGps",
+  "version": "1.0.0",
+  "description": "Small integer-only NMEA GPS parser (RMC, GGA) with a speed filter and corrupt-data detector. Hardware-free C core; Arduino class reads any Stream.",
+  "keywords": ["gps", "nmea", "speedometer", "rmc", "gga"],
+  "authors": [{ "name": "Kathy", "maintainer": true }],
+  "frameworks": "*",
+  "platforms": "*",
+  "build": {
+    "libArchive": false
+  }
+}

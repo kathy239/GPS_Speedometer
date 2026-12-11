@@ -1,0 +1,12 @@
+{
+  "name": "PagedOLED",
+  "version": "1.0.0",
+  "description": "SSD1306 128x64 OLED over bit-banged I2C, drawn page by page without a frame buffer. Plain C core with hardware hooks; Arduino adapter included.",
+  "keywords": ["ssd1306", "oled", "display", "i2c"],
+  "authors": [{ "name": "Kathy", "maintainer": true }],
+  "frameworks": "*",
+  "platforms": "*",
+  "build": {
+    "libArchive": false
+  }
+}
